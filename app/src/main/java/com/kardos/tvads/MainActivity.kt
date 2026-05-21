@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var player: ExoPlayer
     private lateinit var playerView: PlayerView
+    private var isPlayerInitialized = false
 
     private val logTag = "USB_PLAYER"
     private val reqStorage = 1001
@@ -180,6 +181,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!isPlayerInitialized) {
+            initializePlayer()
+            applyRotation()
+            if (playbackStarted) {
+                playCurrentVideo()
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
             allFilesRequestInFlight = false
         }
@@ -191,10 +199,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun initializePlayer() {
+        if (isPlayerInitialized) return
         player = ExoPlayer.Builder(this).build()
         playerView = findViewById(R.id.player_view)
         playerView.player = player
         playerView.useController = false
+        isPlayerInitialized = true
 
         @androidx.media3.common.util.UnstableApi
         playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
@@ -545,7 +555,10 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         handler.removeCallbacksAndMessages(null)
-        player.release()
+        if (isPlayerInitialized) {
+            player.release()
+            isPlayerInitialized = false
+        }
     }
 
     override fun onDestroy() {
