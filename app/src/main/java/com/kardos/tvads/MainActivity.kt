@@ -31,8 +31,12 @@ import com.kardos.tvads.boot.SettingsManager
 import com.kardos.tvads.boot.SettingsManagerConstants
 import java.io.File
 import java.io.FileOutputStream
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,6 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentVideoIndex = 0
     private var videoFiles: List<File> = emptyList()
+    private var usingUsbSource = false
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -60,12 +65,10 @@ class MainActivity : AppCompatActivity() {
     private val keyRotation = "rotation_state"
 
     // Remote cache settings
-    private val remoteVideoUrl = "https://pics.kardos.ru/video.mp4"
+    private val remotePlaylistUrl = "https://pics.kardos.ru/playlist.m4u"
     private val downloadDir = File("/storage/emulated/0/Download")
-    private val cachedVideoName = "tvad_cached_remote.mp4"
-    private val keyRemoteEtag = "remote_etag"
-    private val keyRemoteLastModified = "remote_last_modified"
-    private val keyRemoteLength = "remote_content_length"
+    private val remotePlaylistCacheDir = File(downloadDir, "tvad_playlist_cache")
+    private val keyRemotePlaylistHash = "remote_playlist_hash"
 
     @Volatile
     private var updateCheckInProgress = false
@@ -101,21 +104,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun ensureStorageAccessThenStart() {
         if (playbackStarted) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !pm.isIgnoringBatteryOptimizations(packageName)) {
+            if (!batteryOptRequestInFlight) {
+                batteryOptRequestInFlight = true
+                requestIgnoreBatteryOptimizations()
+                return
+            }
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             if (!allFilesRequestInFlight) {
                 allFilesRequestInFlight = true
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
                 intent.data = Uri.parse("package:$packageName")
                 startActivity(intent)
-                return
-            }
-        }
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !pm.isIgnoringBatteryOptimizations(packageName)) {
-            if (!batteryOptRequestInFlight) {
-                batteryOptRequestInFlight = true
-                requestIgnoreBatteryOptimizations()
                 return
             }
         }
@@ -139,9 +142,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         playbackStarted = true
-        maybeUpdateRemoteVideo {
-            refreshSourceAndStartPlayback()
-        }
+        refreshPlaylistAndStartPlayback()
     }
 
     private fun requestIgnoreBatteryOptimizations() {
@@ -271,14 +272,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshSourceAndStartPlayback() {
+    private fun refreshPlaylistAndStartPlayback() {
         refreshPlaylistFromCurrentSources()
-        if (videoFiles.isEmpty()) {
-            Log.i(logTag, "No local videos found in USB or Download")
+        if (usingUsbSource) {
+            if (videoFiles.isEmpty()) {
+                Log.i(logTag, "No local videos found on USB")
+                return
+            }
+            currentVideoIndex = 0
+            playCurrentVideo()
             return
         }
-        currentVideoIndex = 0
-        playCurrentVideo()
+
+        maybeUpdateRemotePlaylist {
+            refreshPlaylistFromCurrentSources()
+            if (videoFiles.isEmpty()) {
+                Log.i(logTag, "No cached videos found in Download")
+                return@maybeUpdateRemotePlaylist
+            }
+            currentVideoIndex = 0
+            playCurrentVideo()
+        }
     }
 
     private fun refreshPlaylistFromCurrentSources() {
@@ -288,15 +302,17 @@ class MainActivity : AppCompatActivity() {
             val searchDir = videoFolder ?: usbDevice
             val usbVideos = findVideoFiles(searchDir)
             if (usbVideos.isNotEmpty()) {
+                usingUsbSource = true
                 videoFiles = usbVideos
                 Log.i(logTag, "Using USB source: ${searchDir.absolutePath}; files=${usbVideos.size}")
                 return
             }
         }
 
-        val downloadVideos = findVideoFiles(downloadDir)
+        usingUsbSource = false
+        val downloadVideos = loadCachedRemotePlaylistFiles()
         videoFiles = downloadVideos
-        Log.i(logTag, "Using Download source: ${downloadDir.absolutePath}; files=${downloadVideos.size}")
+        Log.i(logTag, "Using Download cache source: ${remotePlaylistCacheDir.absolutePath}; files=${downloadVideos.size}")
     }
 
     private fun findUsbDevice(): File? {
@@ -355,6 +371,32 @@ class MainActivity : AppCompatActivity() {
         return primary.sortedBy { it.name } + other.sortedBy { it.name }
     }
 
+    private fun loadCachedRemotePlaylistFiles(): List<File> {
+        if (!remotePlaylistCacheDir.exists() || !remotePlaylistCacheDir.isDirectory) return emptyList()
+
+        return remotePlaylistCacheDir.listFiles()
+            ?.filter { it.isFile && it.length() > 0 }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    private fun playlistCacheFileForEntry(index: Int, entryUrl: String): File {
+        val parsed = URL(entryUrl)
+        val rawName = parsed.path.substringAfterLast('/').ifBlank { "video" }
+        val baseName = rawName.substringBeforeLast('.', rawName).ifBlank { "video" }
+        val ext = rawName.substringAfterLast('.', "mp4").lowercase(Locale.US)
+        val safeBase = baseName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val hash = hashText(entryUrl).take(8)
+        val fileName = String.format(Locale.US, "%02d_%s_%s.%s", index + 1, safeBase, hash, ext)
+        return File(remotePlaylistCacheDir, fileName)
+    }
+
+    private fun hashText(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val bytes = digest.digest(text.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     private fun isVideoPlayableOnDevice(file: File): Boolean {
         try {
             val retriever = MediaMetadataRetriever()
@@ -406,8 +448,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun playNextVideo() {
         currentVideoIndex++
-        maybeUpdateRemoteVideo {
-            handler.postDelayed({
+        handler.postDelayed({
+            refreshPlaylistFromCurrentSources()
+            if (usingUsbSource) {
+                if (videoFiles.isNotEmpty()) {
+                    if (currentVideoIndex >= videoFiles.size) {
+                        currentVideoIndex = 0
+                    }
+                    playCurrentVideo()
+                } else {
+                    Log.i(logTag, "No videos after USB refresh")
+                }
+                return@postDelayed
+            }
+
+            maybeUpdateRemotePlaylist {
                 refreshPlaylistFromCurrentSources()
                 if (videoFiles.isNotEmpty()) {
                     if (currentVideoIndex >= videoFiles.size) {
@@ -415,13 +470,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     playCurrentVideo()
                 } else {
-                    Log.i(logTag, "No videos after refresh")
+                    Log.i(logTag, "No videos after remote refresh")
                 }
-            }, 1000)
-        }
+            }
+        }, 1000)
     }
 
-    private fun maybeUpdateRemoteVideo(onDone: () -> Unit) {
+    private fun maybeUpdateRemotePlaylist(onDone: () -> Unit) {
         if (updateCheckInProgress) {
             onDone()
             return
@@ -429,95 +484,118 @@ class MainActivity : AppCompatActivity() {
 
         updateCheckInProgress = true
         Thread {
+            var updated = false
             try {
-                val remoteMeta = fetchRemoteMetadata(remoteVideoUrl)
-                if (remoteMeta != null) {
-                    val localFile = File(downloadDir, cachedVideoName)
-                    val shouldDownload = shouldDownloadRemote(localFile, remoteMeta)
-                    if (shouldDownload) {
-                        downloadRemoteVideo(remoteVideoUrl, localFile)
-                        saveRemoteMetadata(remoteMeta)
-                        Log.i(logTag, "Remote cache updated: ${localFile.absolutePath}")
+                val remoteEntries = fetchRemotePlaylistEntries(remotePlaylistUrl)
+                if (remoteEntries.isNullOrEmpty()) {
+                    Log.w(logTag, "Remote playlist fetch failed or returned no items, keeping existing cache")
+                } else {
+                    val playlistHash = hashText(remoteEntries.joinToString("\n"))
+                    val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                    val oldHash = prefs.getString(keyRemotePlaylistHash, null)
+                    val expectedFiles = remoteEntries.mapIndexed { index, entry ->
+                        playlistCacheFileForEntry(index, entry)
+                    }
+                    val cacheComplete = expectedFiles.all { it.exists() && it.length() > 0 }
+
+                    if (playlistHash != oldHash || !cacheComplete) {
+                        syncRemotePlaylistCache(remoteEntries, expectedFiles)
+                        prefs.edit().putString(keyRemotePlaylistHash, playlistHash).apply()
+                        Log.i(logTag, "Remote playlist cache updated; items=${remoteEntries.size}")
+                        updated = true
                     } else {
-                        Log.i(logTag, "Remote video is not newer")
+                        Log.i(logTag, "Remote playlist is not newer")
                     }
                 }
             } catch (e: Exception) {
-                Log.e(logTag, "Remote update check failed", e)
+                Log.e(logTag, "Remote playlist update failed", e)
             } finally {
                 updateCheckInProgress = false
+                if (!updated) {
+                    Log.i(logTag, "Using existing remote cache without changes")
+                }
                 handler.post { onDone() }
             }
         }.start()
     }
 
-    private data class RemoteMeta(
-        val etag: String?,
-        val lastModified: Long,
-        val contentLength: Long
-    )
-
-    private fun fetchRemoteMetadata(url: String): RemoteMeta? {
+    private fun fetchRemotePlaylistEntries(url: String): List<String>? {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "HEAD"
+            requestMethod = "GET"
             connectTimeout = 10000
-            readTimeout = 10000
+            readTimeout = 15000
             instanceFollowRedirects = true
+            setRequestProperty("Accept", "text/plain, */*")
+            setRequestProperty("User-Agent", "tvadplayer/1.0")
+            setRequestProperty("Connection", "close")
+            useCaches = false
         }
 
-        return try {
-            connection.connect()
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                Log.w(logTag, "HEAD failed with code=$code")
-                null
-            } else {
-                RemoteMeta(
-                    etag = connection.getHeaderField("ETag"),
-                    lastModified = connection.lastModified,
-                    contentLength = connection.contentLengthLong
-                )
+        try {
+            val entries = mutableListOf<String>()
+            val stream = try {
+                connection.connect()
+                connection.inputStream
+            } catch (e: Exception) {
+                Log.e(logTag, "Playlist fetch failed before reading body", e)
+                return null
             }
+
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                reader.lineSequence().forEach { rawLine ->
+                    val line = rawLine.trim()
+                    if (line.isNotEmpty() && !line.startsWith("#")) {
+                        try {
+                            val resolved = URL(URL(url), line).toString()
+                            entries.add(resolved)
+                        } catch (e: Exception) {
+                            Log.w(logTag, "Skip invalid playlist entry: $line", e)
+                        }
+                    }
+                }
+            }
+            return entries
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun shouldDownloadRemote(localFile: File, remote: RemoteMeta): Boolean {
-        if (!localFile.exists() || localFile.length() <= 0) return true
-
-        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        val oldEtag = prefs.getString(keyRemoteEtag, null)
-        val oldLastModified = prefs.getLong(keyRemoteLastModified, -1L)
-        val oldLength = prefs.getLong(keyRemoteLength, -1L)
-
-        if (!remote.etag.isNullOrEmpty() && remote.etag != oldEtag) return true
-        if (remote.lastModified > 0 && remote.lastModified != oldLastModified) return true
-        if (remote.contentLength > 0 && remote.contentLength != oldLength) return true
-
-        return false
-    }
-
-    private fun saveRemoteMetadata(remote: RemoteMeta) {
-        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(keyRemoteEtag, remote.etag)
-            .putLong(keyRemoteLastModified, remote.lastModified)
-            .putLong(keyRemoteLength, remote.contentLength)
-            .apply()
-    }
-
-    private fun downloadRemoteVideo(url: String, targetFile: File) {
-        if (!downloadDir.exists()) {
-            downloadDir.mkdirs()
+    private fun syncRemotePlaylistCache(entries: List<String>, expectedFiles: List<File>) {
+        if (!remotePlaylistCacheDir.exists()) {
+            remotePlaylistCacheDir.mkdirs()
         }
 
-        val tempFile = File(downloadDir, "$cachedVideoName.tmp")
+        entries.forEachIndexed { index, entryUrl ->
+            val targetFile = expectedFiles[index]
+            if (targetFile.exists() && targetFile.length() > 0) {
+                return@forEachIndexed
+            }
+            downloadRemotePlaylistItem(entryUrl, targetFile)
+        }
+
+        val expectedNames = expectedFiles.map { it.name }.toSet()
+        remotePlaylistCacheDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name !in expectedNames) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun downloadRemotePlaylistItem(url: String, targetFile: File) {
+        if (!remotePlaylistCacheDir.exists()) {
+            remotePlaylistCacheDir.mkdirs()
+        }
+
+        val tempFile = File(remotePlaylistCacheDir, "${targetFile.name}.tmp")
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15000
             readTimeout = 30000
             instanceFollowRedirects = true
+            setRequestProperty("Accept", "video/*, */*")
+            setRequestProperty("User-Agent", "tvadplayer/1.0")
+            setRequestProperty("Connection", "close")
+            useCaches = false
         }
 
         try {
@@ -546,7 +624,7 @@ class MainActivity : AppCompatActivity() {
             }
         } finally {
             connection.disconnect()
-            if (tempFile.exists() && tempFile.name.endsWith(".tmp")) {
+            if (tempFile.exists()) {
                 tempFile.delete()
             }
         }

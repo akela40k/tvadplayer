@@ -4,7 +4,9 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+
 android {
+
     namespace = "com.kardos.tvads"
     compileSdk {
         version = release(36)
@@ -13,9 +15,9 @@ android {
     defaultConfig {
         applicationId = "com.kardos.tvads"
         minSdk = 24
-        targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.9"
+        targetSdk = 33
+        versionCode = 4
+        versionName = "1.0.10"
 
     }
 
