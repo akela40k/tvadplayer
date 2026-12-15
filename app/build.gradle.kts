@@ -15,9 +15,9 @@ android {
     defaultConfig {
         applicationId = "com.kardos.tvads"
         minSdk = 24
-        targetSdk = 33
-        versionCode = 4
-        versionName = "1.0.10"
+        targetSdk = 36
+        versionCode = 5
+        versionName = "1.0.11"
 
     }
 
